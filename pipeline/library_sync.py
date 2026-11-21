@@ -154,8 +154,10 @@ def sync_to():
         from .storage import RawItem
         themes = {t.key: t.name for t in repo.active_themes(session)}
         groups = {}
+        # 注意：不要加 limit 截断。sync 是"按主题全量镜像"，一旦截断，
+        # 最新入库的素材会被静默丢弃（早期写成 limit(2000) 就漏过最后 85 条）。
         for it in (session.query(RawItem)
-                   .order_by(RawItem.fetched_at.asc()).limit(2000).all()):
+                   .order_by(RawItem.fetched_at.asc()).all()):
             groups.setdefault(it.theme_key or "_base", []).append(it)
     for key, items in groups.items():
         name = themes.get(key, THEME_CN_FALLBACK.get(key, key))
