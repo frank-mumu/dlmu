@@ -8,6 +8,7 @@
 用法：python3 pipeline/library_archive.py <date:YYYY-MM-DD>
 """
 import glob
+import json
 import os
 import re
 import subprocess
@@ -48,6 +49,26 @@ def ensure_folder(title, parent_id):
               "--space-id", SPACE_ID, "--parent-id", parent_id])
     m = re.search(r"KS_FOLDER_CREATE\t(\S+)\t", out)
     return m.group(1) if m else None
+
+
+
+def _doc_create(args):
+    """调用新版 document.py create，返回 (node_id, link, raw_out)。"""
+    out = sh(["python3", f"{LIB}/doc/scripts/document.py"] + args)
+    node_id, link = None, None
+    try:
+        d = json.loads(out[out.index("{"):])
+        data = d.get("data") or {}
+        node_id = data.get("nodeBlockId") or data.get("node_id")
+        link = data.get("url") or data.get("overwrite_url")
+    except Exception:
+        m = re.search(r"KS_DOC_CREATE\t(\S+)\t", out)
+        node_id = m.group(1) if m else None
+        lk = re.search(r"https://www\.workbuddy\.cn/space/d/\S+", out)
+        link = lk.group(0) if lk else None
+    if not link and node_id:
+        link = f"https://www.workbuddy.cn/space/d/{node_id}"
+    return node_id, link, out
 
 
 def upload_image(path):
@@ -120,20 +141,19 @@ def build_doc(run_dir, theme_dir_name):
     md += ["## 复核结论", "", verdict or "—", ""]
     tmp_md = "/tmp/_topic_doc.md"
     open(tmp_md, "w", encoding="utf-8").write("\n".join(md))
-    out = sh(["python3", f"{LIB}/doc/create_doc.py", "--title", name,
-              "--space-id", SPACE_ID, "--parent-id", theme_folder,
-              "--content-file", tmp_md])
-    m = re.search(r"KS_DOC_CREATE\t(\S+)\t", out)
-    node_id = m.group(1) if m else None
-    link = re.search(r"https://www\.workbuddy\.cn/space/d/\S+", out)
+    node_id, link, out = _doc_create([
+        "create", "--title", name, "--space-id", SPACE_ID,
+        "--parent-id", theme_folder, "--content-file", tmp_md])
     atts = 0
     if node_id:
         for z in glob.glob(os.path.join(OUT, name + ".zip")):
             sh(["python3", f"{LIB}/attachment/attachment.py", "upload",
                 "--node-id", node_id, "--path", os.path.abspath(z)])
             atts += 1
+    if not node_id:
+        print(f"[archive] 建文档失败: {name} | {out[:300]}")
     return {"name": name, "title": title, "images": len(pngs),
-            "node_id": node_id, "link": link.group(0) if link else None,
+            "node_id": node_id, "link": link,
             "verdict": verdict, "atts": atts}
 
 
@@ -154,15 +174,15 @@ def build_summary_doc(day, runs):
     doc_title = "内容日报"
     ch = children(date_folder)
     if doc_title in ch:   # 已存在 → 全量覆盖
-        out = sh(["python3", f"{LIB}/doc/create_doc.py",
-                  "--node-block-id", ch[doc_title], "--space-id", SPACE_ID,
-                  "--confirm-overwrite", "--content-file", tmp])
+        node_id, link, out = _doc_create([
+            "create", "--node-id", ch[doc_title], "--content-file", tmp])
     else:
-        out = sh(["python3", f"{LIB}/doc/create_doc.py", "--title", doc_title,
-                  "--space-id", SPACE_ID, "--parent-id", date_folder,
-                  "--content-file", tmp])
-    link = re.search(r"https://www\.workbuddy\.cn/space/d/\S+", out)
-    return {"link": link.group(0) if link else None}
+        node_id, link, out = _doc_create([
+            "create", "--title", doc_title, "--space-id", SPACE_ID,
+            "--parent-id", date_folder, "--content-file", tmp])
+    if not link:
+        print(f"[archive] 建汇总失败: {out[:300]}")
+    return {"node_id": node_id, "link": link}
 
 
 def main():
