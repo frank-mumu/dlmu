@@ -45,18 +45,38 @@ def _save_map(m):
     json.dump(m, open(MAP_PATH, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
 
 
-def _find_node_by_title(title):
-    """按标题搜索节点，返回 (node_id, kind) 或 None。"""
-    out = _sh(["python3", f"{LIB}/space_api.py", "space.searcher.search-nodes",
-               "--query", title, "--size", "10"])
-    try:
-        data = json.loads(out[out.index("{"):])
-    except Exception:
-        return None
-    for n in (data.get("data", {}).get("nodes")
-              or data.get("data", {}).get("results") or []):
-        if n.get("title") == title and n.get("spaceId", SPACE_ID) == SPACE_ID:
-            return n.get("nodeId") or n.get("nodeBlockId") or n.get("id")
+def _doc_script():
+    """资料库 skill v0.7.1 起文档读写统一走 doc/scripts/document.py。"""
+    return f"{LIB}/doc/scripts/document.py"
+
+
+def _find_node_by_title(title, parent_id=None):
+    """按标题在空间/指定父节点下查找节点，返回 node_id 或 None。
+
+    旧接口 space.searcher.search-nodes 已在 skill v0.7.1 移除，改为 list-nodes 遍历。
+    """
+    def _list(parent):
+        args = ["python3", f"{LIB}/space_api.py", "space.workspace.list-nodes",
+                "--space-id", SPACE_ID, "--limit", "100"]
+        if parent:
+            args += ["--parent-node-id", parent]
+        out = _sh(args)
+        try:
+            data = json.loads(out[out.index("{"):])
+        except Exception:
+            return []
+        return data.get("data", {}).get("nodes") or []
+
+    roots = _list(parent_id) if parent_id else []
+    queue = list(roots)
+    seen = 0
+    while queue and seen < 200:
+        n = queue.pop(0)
+        seen += 1
+        if n.get("title") == title:
+            return n.get("id") or n.get("nodeId") or n.get("nodeBlockId")
+        if n.get("kind") == "folder":
+            queue.extend(_list(n.get("id")))
     return None
 
 
@@ -72,8 +92,15 @@ def _ensure_folder(m):
     if not fid:
         out = _sh(["python3", f"{LIB}/manage/create_folder.py",
                    "--title", FOLDER_TITLE, "--space-id", SPACE_ID])
+        # create_folder.py 可能输出 KS_FOLDER_CREATE 或 JSON（data.nodeBlockId）
         mm = re.search(r"KS_FOLDER_CREATE\t(\S+)\t", out)
         fid = mm.group(1) if mm else None
+        if not fid:
+            try:
+                d = json.loads(out[out.index("{"):])
+                fid = (d.get("data") or {}).get("nodeBlockId") or (d.get("data") or {}).get("id")
+            except Exception:
+                fid = None
     if fid:
         m["folder"] = fid
         _save_map(m)
@@ -108,16 +135,28 @@ def _ensure_theme_doc(m, folder_id, theme_key, theme_name):
                "--title", folder_title, "--space-id", SPACE_ID,
                "--parent-id", folder_id])
     mm = re.search(r"KS_FOLDER_CREATE\t(\S+)\t", sub)
-    sub_id = mm.group(1) if mm else folder_id
+    sub_id = mm.group(1) if mm else None
+    if not sub_id:
+        try:
+            d = json.loads(sub[sub.index("{"):])
+            sub_id = (d.get("data") or {}).get("nodeBlockId") or (d.get("data") or {}).get("id")
+        except Exception:
+            sub_id = None
+    sub_id = sub_id or folder_id
     title = _theme_doc_title(theme_key, theme_name)
-    node = _find_node_by_title(title)
+    node = _find_node_by_title(title, sub_id)
     if not node:
-        out = _sh(["python3", f"{LIB}/doc/create_doc.py",
-                   "--title", title, "--space-id", SPACE_ID,
-                   "--parent-id", sub_id,
-                   "--content", f"# {title}\n\n> 由流水线自动维护，请勿手工编辑。"])
-        mm = re.search(r"KS_DOC_CREATE\t(\S+)\t", out)
-        node = mm.group(1) if mm else None
+        content = f"# {title}\n\n> 由流水线自动维护，请勿手工编辑。"
+        r = subprocess.run(
+            ["python3", _doc_script(), "create", "--title", title,
+             "--space-id", SPACE_ID, "--parent-id", sub_id, "--stdin"],
+            input=content, capture_output=True, text=True, timeout=180)
+        out = (r.stdout or "") + (r.stderr or "")
+        try:
+            d = json.loads(out[out.index("{"):])
+            node = (d.get("data") or {}).get("nodeBlockId")
+        except Exception:
+            node = None
     if node:
         docs[theme_key] = node
         _save_map(m)
@@ -168,10 +207,11 @@ def sync_to():
         md = build_theme_md(items, key, name)
         tmp = "/tmp/_lib_sync.md"
         open(tmp, "w", encoding="utf-8").write(md)
-        out = _sh(["python3", f"{LIB}/doc/create_doc.py",
-                   "--node-block-id", node, "--space-id", SPACE_ID,
-                   "--confirm-overwrite", "--content-file", tmp], timeout=180)
-        (done if "KS_DOC_CREATE" in out or "KS_USER_REPLY" in out else failed).append(
+        out = _sh(["python3", _doc_script(), "create",
+                   "--node-id", node, "--content-file", tmp], timeout=300)
+        ok = ('"overwrite_status":"overwritten"' in out.replace(" ", "")
+              or "KS_DOC_CREATE" in out or "KS_USER_REPLY" in out)
+        (done if ok else failed).append(
             {"theme": key, "items": len(items), "node": node})
     return {"ok": True, "synced": done, "failed": failed,
             "links": {k: f"https://www.workbuddy.cn/space/d/{v}"
@@ -191,7 +231,10 @@ def _unescape_md(x):
 
 
 def _parse_doc_sections(out):
-    """解析 get_doc_reviews 输出（XML 块结构），返回 [{day,title,url,scope,content}]。"""
+    """解析 get_doc_reviews 输出（XML 块结构），返回 [{day,title,url,scope,content}]。
+
+    兼容旧格式；新接口返回的 Markdown 走 _parse_md_sections。
+    """
     lines = [ln for ln in out.splitlines() if not ln.startswith("KS_")]
     xml = "\n".join(lines)
     xml = re.sub(r"^---\n.*?\n---\n", "", xml, flags=re.S)   # 去 front-matter
@@ -218,16 +261,62 @@ def _parse_doc_sections(out):
     return sections
 
 
+def _parse_md_sections(md):
+    """解析 document.py read 返回的 Markdown（`## [日期] 标题` 分节）。"""
+    md = _unescape_md(md)
+    sections = []
+    for part in re.split(r"^##\s+", md, flags=re.M)[1:]:
+        head, _, body = part.partition("\n")
+        m = re.match(r"\[([\d-]+)\]\s*(.+)", head.strip())
+        if not m:
+            continue
+        day, sec_title = m.group(1), m.group(2).strip()
+        text = body.strip()
+        url_m = re.search(r"原文：(\S+)", text)
+        scope_m = re.search(r"scope：(\S+)", text)
+        lines = [ln for ln in text.splitlines()
+                 if not re.match(r"^\s*-\s*scope：", ln)]
+        sections.append({
+            "day": day, "title": sec_title,
+            "url": url_m.group(1) if url_m and url_m.group(1) != "—" else None,
+            "scope": scope_m.group(1) if scope_m else None,
+            "content": "\n".join(lines).strip(),
+        })
+    return sections
+
+
+def _read_doc_markdown(node):
+    import tempfile
+    fd, path = tempfile.mkstemp(suffix=".json")
+    os.close(fd)
+    try:
+        out = _sh(["python3", _doc_script(), "read", node, "--out", path],
+                  timeout=300)
+        data = None
+        try:
+            data = json.load(open(path, encoding="utf-8"))
+        except Exception:
+            try:
+                data = json.loads(out[out.index("{"):])
+            except Exception:
+                return None
+        return (data.get("data") or {}).get("markdown")
+    finally:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
 def sync_from():
     """资料库 → 本地 SQLite（换机恢复：按分节解析读回，去重入库）。"""
     m = _load_map()
     restored, new = 0, 0
     for theme_key, node in m.get("themes", {}).items():
-        out = _sh(["python3", f"{LIB}/doc/get_doc_reviews.py",
-                   "--page-id", node], timeout=180)
-        if "KS_DOC_REVIEWS" not in out:
+        md = _read_doc_markdown(node)
+        if not md:
             continue
-        for sec in _parse_doc_sections(out):
+        for sec in _parse_md_sections(md):
             restored += 1
             with session_scope() as session:
                 _, created = repo.add_raw_item(
